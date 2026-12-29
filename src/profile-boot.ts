@@ -28,6 +28,7 @@ import type { Context } from "@deepseek-ai/cordis";
 
 import type { HarnessHost } from "./harness.ts";
 import { logDebug } from "./log.ts";
+import { extractProviderProfilesFromRows, loadSharedLlmConfig, mergePiAiConfigs } from "./shared-llm-config.ts";
 import { readStandaloneModel, readStandalonePermission, writeStandaloneModel, writeStandalonePermission } from "./standalone-defaults.ts";
 
 /** Loader patch entries (opaque to us; owned by the harness loader). */
@@ -287,7 +288,7 @@ export async function bootAcpProfile(
         });
     }
 
-    // ---- Home layer and CLI-equivalent overlays -------------------------
+    // ---- Home layer, shared Web/Desktop LLM config, and CLI overlays ----
     const homePatchPath = join(home, "cordis.patch.yml");
     const homePatches = appBoot.loadOptionalPatches(BIN, homePatchPath) ?? [];
     const rows = new Map<string, PatchEntry>();
@@ -295,6 +296,53 @@ export async function bootAcpProfile(
         if (typeof row.id === "string") rows.set(row.id, row);
     }
     const overlays: PatchEntry[] = [];
+
+    // Import LLM/provider configuration from sibling DSH profiles (Web UI,
+    // Desktop app, ACP profile, and legacy settings.yaml), deep-merging
+    // `llm-pi-ai.config.providers` with `$DSH_HOME/cordis.patch.yml` taking
+    // highest precedence per provider key.
+    const sharedLlm = loadSharedLlmConfig(home, {
+        loadPatch: (patchPath) => appBoot.loadOptionalPatches(BIN, patchPath),
+        includeAcpProfile: true,
+        homePatches,
+    });
+    if (sharedLlm.sources.length > 0) {
+        logDebug(`profile: merged shared LLM config from ${sharedLlm.sources.join(", ")}`);
+    }
+    if (sharedLlm.piAiConfig !== undefined && rows.has("llm-pi-ai")) {
+        const mergedPiAi = mergePiAiConfigs(
+            rows.get("llm-pi-ai")?.config,
+            sharedLlm.piAiConfig,
+        );
+        if (mergedPiAi !== undefined) {
+            overlays.push({ id: "llm-pi-ai", config: mergedPiAi });
+        }
+    }
+    if (sharedLlm.deepseekConfig !== undefined && rows.has("llm-deepseek")) {
+        overlays.push({
+            id: "llm-deepseek",
+            config: { ...(rows.get("llm-deepseek")?.config ?? {}), ...sharedLlm.deepseekConfig },
+        });
+    }
+    if (sharedLlm.deepseekAccountConfig !== undefined && rows.has("llm-deepseek-account")) {
+        overlays.push({
+            id: "llm-deepseek-account",
+            config: {
+                ...(rows.get("llm-deepseek-account")?.config ?? {}),
+                ...sharedLlm.deepseekAccountConfig,
+            },
+        });
+    }
+    if (sharedLlm.defaultModelConfig !== undefined && rows.has("agent-default-model")) {
+        overlays.push({
+            id: "agent-default-model",
+            config: {
+                ...(rows.get("agent-default-model")?.config ?? {}),
+                ...sharedLlm.defaultModelConfig,
+            },
+        });
+    }
+
     // The dsh CLI injects its shipped preset root into any agent-presets row.
     const shippedPresets = join(dshDir, "config", "agent-presets") + sep;
     if (rows.has("agent-presets") && existsSync(shippedPresets)) {
@@ -351,6 +399,11 @@ export async function bootAcpProfile(
     }
 
     const allPatches = [...bundlePatches, ...homePatches, ...overlays];
+    const providerProfiles = extractProviderProfilesFromRows([
+        ...rows.values(),
+        ...homePatches,
+        ...overlays,
+    ]);
 
     // ---- Boot ------------------------------------------------------------
     const launchEnvironment = appBoot.loadLayeredEnv("dsh");
@@ -374,6 +427,7 @@ export async function bootAcpProfile(
                 version: host.dshVersion ?? host.version,
                 source: host.source,
             });
+            (hostCtx as BootedContext).provide("dshAcpProviderProfiles", providerProfiles);
             (hostCtx as BootedContext).provide("dshAcpSavePermission", (mode: string) => writeStandalonePermission(home, mode));
             (hostCtx as BootedContext).provide("dshAcpSaveModel", (model: Parameters<typeof writeStandaloneModel>[1]) => writeStandaloneModel(home, model));
             // Explicit Host-service rows bypass the ACP plugin's fallback mount.

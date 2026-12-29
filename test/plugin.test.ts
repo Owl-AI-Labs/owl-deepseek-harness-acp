@@ -216,4 +216,87 @@ describe("embeddable ACP Host plugin", () => {
         expect(imports).toEqual([]);
         expect(services.has("acpServer")).toBe(true);
     });
+
+    it("merges Web UI llm-pi-ai providers into the live loader when hosted in the acp profile", async () => {
+        const fakeHome = mkdtempSync(join(tmpdir(), "dsh-acp-plugin-web-merge-"));
+        const webDir = join(fakeHome, "profiles", "web");
+        mkdirSync(webDir, { recursive: true });
+        writeFileSync(
+            join(webDir, "cordis.patch.yml"),
+            [
+                "- id: llm-pi-ai",
+                "  config:",
+                "    providers:",
+                "      web-provider:",
+                "        apiKeyEnv: WEB_KEY",
+                "        api: openai-completions",
+                "        baseURL: https://web.example.com/v1",
+                "      acp-override:",
+                "        apiKeyEnv: WEB_OLD_KEY",
+                "",
+            ].join("\n"),
+        );
+        vi.stubEnv("DSH_HOME", fakeHome);
+        try {
+            const updates: Array<{ config: Record<string, unknown> }> = [];
+            const services = new Map<string, unknown>([
+                ["agentPresets", {}],
+                ["dynamicCordisRunner", {}],
+                ["subagentModelSelection", {}],
+                ["profileContext", { name: "acp" }],
+            ]);
+            const ctx = {
+                baseUrl: import.meta.url,
+                get(name: string) {
+                    return services.get(name);
+                },
+                loader: {
+                    entries: () => [
+                        {
+                            options: {
+                                id: "llm-pi-ai",
+                                name: "@deepseek-ai/dsh-llm-pi-ai",
+                                config: {
+                                    providers: {
+                                        "acp-override": { apiKeyEnv: "ACP_WINNING_KEY" },
+                                    },
+                                },
+                            },
+                            update: async (next: { config: Record<string, unknown> }) => {
+                                updates.push(next);
+                            },
+                        },
+                    ],
+                    async import() {
+                        throw new Error("unexpected import");
+                    },
+                    unwrapExports(exports: unknown) {
+                        return exports;
+                    },
+                },
+                async plugin(plugin: unknown) {
+                    if ((plugin as { name?: string }).name === "acp-server") services.set("acpServer", {});
+                },
+            };
+            const plugin = await import("../src/plugin.ts");
+            await plugin.apply(ctx as never);
+
+            expect(updates).toHaveLength(1);
+            expect(updates[0]?.config).toEqual({
+                providers: {
+                    "web-provider": {
+                        apiKeyEnv: "WEB_KEY",
+                        api: "openai-completions",
+                        baseURL: "https://web.example.com/v1",
+                    },
+                    "acp-override": {
+                        apiKeyEnv: "ACP_WINNING_KEY",
+                    },
+                },
+            });
+        } finally {
+            vi.unstubAllEnvs();
+            rmSync(fakeHome, { recursive: true, force: true });
+        }
+    });
 });

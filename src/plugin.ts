@@ -15,9 +15,11 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { Context } from "@deepseek-ai/cordis";
+import { resolveDshHome } from "@deepseek-ai/dsh-home-paths";
 
-import { logWarn } from "./log.ts";
+import { logDebug, logWarn } from "./log.ts";
 import { dshVersionAt, dshVersionSupported, dshVersionUntested, refusalMessage, supportedDshRange, untestedMessage } from "./compat.ts";
+import { loadSharedLlmConfig, mergePiAiConfigs } from "./shared-llm-config.ts";
 import * as bridge from "./bridge/index.ts";
 import * as server from "./server.ts";
 import type { Config } from "./server.ts";
@@ -127,6 +129,71 @@ async function mountAgentPresets(ctx: Context): Promise<void> {
     }
 }
 
+/**
+ * When hosted inside a non-UI dsh profile (such as `dsh --profile acp`),
+ * import third-party `llm-pi-ai` providers saved in the Web/Desktop profile
+ * patch layers into the live in-memory `llm-pi-ai` entry so models created in
+ * the DSH Web UI appear in ACP without mutating any profile file on disk.
+ */
+async function syncSiblingWebProviders(ctx: Context): Promise<void> {
+    const profileCtx = ctx.get("profileContext") as { name?: unknown } | undefined;
+    if (profileCtx === undefined) return;
+    if (profileCtx.name === "web" || profileCtx.name === "desktop") return;
+    const loader = ctx.loader as unknown as {
+        entries?: () => Iterable<{
+            options?: { id?: unknown; name?: unknown; disabled?: unknown; config?: unknown };
+            update?: (options: { config: Record<string, unknown> }) => Promise<void>;
+        }>;
+    } | undefined;
+    if (typeof loader?.entries !== "function") return;
+    const shared = loadSharedLlmConfig(resolveDshHome(), { includeAcpProfile: false });
+    const sharedProviders = shared.piAiConfig?.["providers"];
+    if (
+        sharedProviders === null ||
+        typeof sharedProviders !== "object" ||
+        Array.isArray(sharedProviders) ||
+        Object.keys(sharedProviders).length === 0
+    ) {
+        return;
+    }
+    const piAiEntry = [...loader.entries()].find(
+        (entry) =>
+            entry.options?.disabled !== true &&
+            (entry.options?.id === "llm-pi-ai" ||
+                (typeof entry.options?.name === "string" &&
+                    entry.options.name.includes("dsh-llm-pi-ai"))),
+    );
+    if (piAiEntry === undefined || typeof piAiEntry.update !== "function") return;
+
+    const existingConfig =
+        piAiEntry.options?.config !== null &&
+        typeof piAiEntry.options?.config === "object" &&
+        !Array.isArray(piAiEntry.options?.config)
+            ? (piAiEntry.options.config as Record<string, unknown>)
+            : {};
+    const existingProviders =
+        existingConfig["providers"] !== null &&
+        typeof existingConfig["providers"] === "object" &&
+        !Array.isArray(existingConfig["providers"])
+            ? (existingConfig["providers"] as Record<string, unknown>)
+            : {};
+
+    const missingKeys = Object.keys(sharedProviders).filter(
+        (key) => !Object.hasOwn(existingProviders, key),
+    );
+    if (missingKeys.length === 0) return;
+
+    // Active ACP profile / home patch overrides keep precedence over Web UI entries.
+    const merged = mergePiAiConfigs(shared.piAiConfig, existingConfig);
+    if (merged === undefined) return;
+    try {
+        await piAiEntry.update({ config: merged });
+        logDebug(`dsh-acp-plugin: merged ${missingKeys.length} Web/Desktop llm-pi-ai provider(s) (${missingKeys.join(", ")})`);
+    } catch (error: unknown) {
+        logWarn(`dsh-acp-plugin: failed to merge Web/Desktop llm-pi-ai providers: ${String(error)}`);
+    }
+}
+
 export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (ctx.get("acpServer") !== undefined) return;
     // A standalone runtime is outside the ACP package's node_modules tree.
@@ -169,6 +236,7 @@ export async function apply(ctx: Context, config: Config = {}): Promise<void> {
     if (ctx.get("subagentModelSelection") === undefined && resolvedHostModule(hostCtx, modelSettings) !== modelSettings) {
         await mountService(hostCtx, "subagentModelSelection", modelSettings);
     }
+    await syncSiblingWebProviders(ctx);
     await mountService(hostCtx, "dynamicCordisRunner", "@deepseek-ai/dsh-cordis-host-runner");
     await mountAgentPresets(hostCtx);
     await ctx.plugin(server, config);

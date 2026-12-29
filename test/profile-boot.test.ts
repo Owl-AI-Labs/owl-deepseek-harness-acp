@@ -16,6 +16,7 @@ import { bootAcpProfile } from "../src/profile-boot.ts";
 import type { HarnessHost } from "../src/harness.ts";
 
 interface ProvidedCtx {
+    patches?: Array<{ id?: string; config?: Record<string, unknown> }>;
     provided: Map<string, unknown>;
     listeners: Map<string, (entry: { options: { name: string }; ctx: Record<string, unknown> }, next: () => Promise<void>) => Promise<void>>;
     fiber: { dispose(): Promise<void> };
@@ -25,7 +26,8 @@ const APP_BOOT_STUB = `
 export function loadOverlayPatches() {
     return [{ id: "stub-overlay" }];
 }
-export function loadOptionalPatches() {
+export function loadOptionalPatches(_bin, patchPath) {
+    if (typeof patchPath === "string" && patchPath.includes("profiles")) return undefined;
     return [{ id: "stub-home" }];
 }
 export function composeEntries() {
@@ -35,6 +37,9 @@ export function composeEntries() {
         { id: "agent-presets", config: {} },
         { id: "permission", config: { defaultPreset: "old" } },
         { id: "agent-default-model", config: {} },
+        { id: "llm-pi-ai", config: {} },
+        { id: "llm-deepseek", config: {} },
+        { id: "llm-deepseek-account", config: {} },
         { id: "session-telemetry-otel", config: {} },
     ];
 }
@@ -46,8 +51,9 @@ export function assertEntriesLoaded() {}
 export async function assertEntriesActivated() {}
 export function installFailLoud() {}
 export function healProfilesModuleFallback() {}
-export async function boot(_bin, _configPath, _patches, prepare) {
+export async function boot(_bin, _configPath, patches, prepare) {
     const ctx = {
+        patches,
         provided: new Map(),
         listeners: new Map(),
         provide(name, value) { this.provided.set(name, value); },
@@ -164,5 +170,43 @@ describe("bootAcpProfile", () => {
         const other = { options: { name: "other-plugin" }, ctx: {} as Record<string, unknown> };
         await patchContext?.(other, async () => {});
         expect(other.ctx["baseUrl"]).toBeUndefined();
+    });
+
+    it("merges Web UI llm-pi-ai providers and exposes dshAcpProviderProfiles", async () => {
+        const webDir = join(home, "profiles", "web");
+        mkdirSync(webDir, { recursive: true });
+        writeFileSync(
+            join(webDir, "cordis.patch.yml"),
+            [
+                "- id: llm-pi-ai",
+                "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+                "  config:",
+                "    providers:",
+                "      web-provider:",
+                "        displayName: Web Provider",
+                "        apiKeyEnv: CC_SWITCH_WEB_KEY",
+                "        api: openai-completions",
+                "        baseURL: https://web.example.com/v1",
+                "",
+            ].join("\n"),
+        );
+        try {
+            const ctx = (await bootAcpProfile(host)) as unknown as ProvidedCtx;
+            const piAiPatch = [...(ctx.patches ?? [])].reverse().find((row) => row.id === "llm-pi-ai");
+            expect(piAiPatch?.config).toMatchObject({
+                providers: {
+                    "web-provider": {
+                        apiKeyEnv: "CC_SWITCH_WEB_KEY",
+                    },
+                },
+            });
+            const profiles = ctx.provided.get("dshAcpProviderProfiles") as Record<
+                string,
+                { apiKeyEnv?: string }
+            >;
+            expect(profiles["web-provider"]?.apiKeyEnv).toBe("CC_SWITCH_WEB_KEY");
+        } finally {
+            rmSync(join(home, "profiles"), { recursive: true, force: true });
+        }
     });
 });

@@ -92,20 +92,23 @@ import {
     advertisedAuthMethods,
     apiKeyFromAuthenticate,
     clientSupportsUrlElicitation,
-    credentialBaseUrlName,
-    credentialEnvNames,
     gatewayFromAuthenticate,
     isApiKeyAuthMethod,
     isBrowserAuthMethod,
     isGatewayAuthMethod,
     isTerminalAuthMethod,
     looksLikeAuthFailure,
-    primaryCredentialName,
     providerFromAuthMethodId,
     shouldOfferLocalAuthPage,
     type ClientAuthCapabilities,
     type ProviderRoute,
 } from "../auth.ts";
+import {
+    credentialBaseUrlNameFor,
+    inspectProviderCredential,
+    isProviderCredentialPresent,
+    primaryCredentialNameFor,
+} from "../provider-credentials.ts";
 import { openLocalAuthPage, startLocalAuthPage } from "../auth-page.ts";
 import { AuthLoginCancelled, runBrowserLogin } from "./auth-flow.ts";
 import { RequestIdTracker, tapRequestIds } from "./request-ids.ts";
@@ -891,6 +894,11 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
         // rebuild on next use so new third-party models appear immediately.
         liveCatalog = undefined;
         effortCache.clear();
+        void listProviderRoutes()
+            .then(() => publishAuthStatus())
+            .catch((error: unknown) => {
+                logDebug(`auth status refresh after adapter update failed: ${String(error)}`);
+            });
     });
 
     /**
@@ -1174,17 +1182,10 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
             detail,
         );
 
-    const credentialPresent = async (provider?: string): Promise<boolean> => {
-        const names = credentialEnvNames(provider).filter((name) => !name.endsWith("_BASE_URL"));
-        for (const name of names) {
-            try {
-                if ((await credentials.resolve(credentialRef(name))) !== undefined) return true;
-            } catch (error: unknown) {
-                logWarn(`credential lookup failed: ${String(error)}`);
-            }
-        }
-        return false;
-    };
+    const credentialPresent = async (provider?: string): Promise<boolean> =>
+        isProviderCredentialPresent(ctx, credentials, provider, (error) => {
+            logWarn(`credential lookup failed: ${String(error)}`);
+        });
 
     const requireCredential = async (provider?: string): Promise<void> => {
         // The gate follows the *resolved* route: an unset adapter `provider`
@@ -2181,20 +2182,14 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
     // ------------------------------------------------------------------ //
 
     const describeCredential = async (provider?: string): Promise<string> => {
-        const names = credentialEnvNames(provider).filter((candidate) => !candidate.endsWith("_BASE_URL"));
-        for (const name of names) {
-            try {
-                const info = await credentials.describe(credentialRef(name));
-                if (info.configured) return info.source ?? "credential store";
-            } catch (error: unknown) {
-                logWarn(`credential describe failed: ${String(error)}`);
-            }
-        }
-        return "not configured";
+        const info = await inspectProviderCredential(ctx, credentials, provider, (error) => {
+            logWarn(`credential describe failed: ${String(error)}`);
+        });
+        return info.configured ? (info.source ?? "credential store") : "not configured";
     };
 
     const saveCredential = async (provider: string | undefined, key: string): Promise<void> => {
-        await credentials.set(credentialRef(primaryCredentialName(provider)), key);
+        await credentials.set(credentialRef(primaryCredentialNameFor(ctx, provider)), key);
     };
 
     const saveGateway = async (
@@ -2203,7 +2198,7 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
         baseUrl: string,
     ): Promise<void> => {
         await saveCredential(provider, key);
-        await credentials.set(credentialRef(credentialBaseUrlName(provider)), baseUrl);
+        await credentials.set(credentialRef(credentialBaseUrlNameFor(ctx, provider)), baseUrl);
     };
 
     /**
@@ -2212,7 +2207,10 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
      * `_meta.provider` — never every provider's credentials.
      */
     const logoutScopedProvider = async (provider: string | undefined): Promise<void> => {
-        for (const name of new Set([primaryCredentialName(provider), credentialBaseUrlName(provider)])) {
+        for (const name of new Set([
+            primaryCredentialNameFor(ctx, provider),
+            credentialBaseUrlNameFor(ctx, provider),
+        ])) {
             try {
                 await credentials.unset(credentialRef(name));
             } catch (error: unknown) {
@@ -2232,14 +2230,9 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
     const computeAuthStatus = async (): Promise<AuthStatus> => {
         const providers: AuthStatusProvider[] = [];
         for (const route of await authStatusRoutes()) {
-            const credentialName = primaryCredentialName(route.id);
-            let info: { configured: boolean; source?: string };
-            try {
-                info = await credentials.describe(credentialRef(credentialName));
-            } catch (error: unknown) {
+            const info = await inspectProviderCredential(ctx, credentials, route.id, (error) => {
                 logWarn(`auth status describe failed for ${route.id}: ${String(error)}`);
-                continue;
-            }
+            });
             if (!info.configured) {
                 if (await hasSubscriptionLogin(resolveDshHome(), route.id)) {
                     providers.push({
@@ -2252,22 +2245,20 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
                 continue;
             }
             let baseUrlConfigured = false;
-            try {
-                baseUrlConfigured = (
-                    await credentials.describe(credentialRef(credentialBaseUrlName(route.id)))
-                ).configured;
-            } catch (error: unknown) {
-                logDebug(`auth status base-url describe failed for ${route.id}: ${String(error)}`);
+            if (info.envName !== undefined) {
+                try {
+                    baseUrlConfigured = (
+                        await credentials.describe(credentialRef(credentialBaseUrlNameFor(ctx, route.id)))
+                    ).configured;
+                } catch (error: unknown) {
+                    logDebug(`auth status base-url describe failed for ${route.id}: ${String(error)}`);
+                }
             }
             providers.push({
                 providerId: route.id,
                 ...(route.name !== undefined ? { name: route.name } : {}),
-                kind: baseUrlConfigured
-                    ? "gateway"
-                    : info.source === "env"
-                      ? "environment"
-                      : "api_key",
-                label: credentialName,
+                kind: baseUrlConfigured ? "gateway" : (info.kind ?? "api_key"),
+                label: info.label ?? primaryCredentialNameFor(ctx, route.id),
             });
         }
         providers.sort((a, b) => a.providerId.localeCompare(b.providerId));
@@ -2305,10 +2296,15 @@ export async function apply(ctx: Context, config: AcpBridgeConfig = {}): Promise
             logDebug(`auth status republish failed: ${String(error)}`);
         });
     });
+    ctx.on("credentials/record-updated" as never, () => {
+        void publishAuthStatus().catch((error: unknown) => {
+            logDebug(`auth status republish failed: ${String(error)}`);
+        });
+    });
 
     /** Browser login through url elicitation (src/bridge/auth-flow.ts). */
     const runBridgeBrowserLogin = async (provider: string | undefined): Promise<void> => {
-        const credentialName = primaryCredentialName(provider);
+        const credentialName = primaryCredentialNameFor(ctx, provider);
         authPageSeq += 1;
         try {
             await runBrowserLogin(

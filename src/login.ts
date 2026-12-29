@@ -7,7 +7,8 @@
  * Never echoes the key.
  */
 
-import { parseLoginArgv, primaryCredentialName } from "./auth.ts";
+import { parseLoginArgv } from "./auth.ts";
+import { primaryCredentialNameFor } from "./provider-credentials.ts";
 import type { Context } from "@deepseek-ai/cordis";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 
@@ -63,7 +64,7 @@ async function readSecret(promptText: string): Promise<string> {
  */
 export async function runLogin(ctx: Context, argv: string[]): Promise<number> {
     const parsed = parseLoginArgv(argv);
-    const name = primaryCredentialName(parsed.provider);
+    const name = primaryCredentialNameFor(ctx, parsed.provider);
     const credentials = ctx.credentials;
     const ref = credentialRef(name);
     const before = await credentials.describe(ref);
